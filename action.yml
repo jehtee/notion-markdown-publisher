@@ -1,0 +1,35 @@
+name: Notion Markdown Publisher
+description: Publish selected Markdown files below a Notion root page.
+author: jehtee
+
+branding:
+  icon: book-open
+  color: blue
+
+inputs:
+  manifest:
+    description: Manifest path relative to the project repository.
+    required: false
+    default: .notion-markdown/pages.json
+  notion-token:
+    description: Notion integration token from an encrypted Actions secret.
+    required: true
+
+outputs:
+  manifest-changed:
+    description: Whether generated page IDs changed the manifest.
+    value: ${{ steps.publish.outputs.manifest-changed }}
+
+runs:
+  using: composite
+  steps:
+    - name: Install locked dependencies
+      shell: bash
+      run: npm ci --ignore-scripts --omit=dev --no-audit --no-fund --prefix "${{ github.action_path }}"
+    - name: Publish selected Markdown
+      id: publish
+      shell: bash
+      env:
+        NOTION_TOKEN: ${{ inputs.notion-token }}
+        NOTION_MARKDOWN_MANIFEST: ${{ inputs.manifest }}
+      run: node "${{ github.action_path }}/src/index.js"
