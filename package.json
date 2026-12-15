@@ -4,11 +4,11 @@
   "private": true,
   "type": "module",
   "dependencies": {
-    "@notionhq/client": "2.2.15",
+    "@notionhq/client": "5.35.2",
     "@tryfabric/martian": "1.2.4"
   },
   "engines": {
-    "node": ">=20"
+    "node": ">=22"
   },
   "scripts": {
     "test": "node --test"
