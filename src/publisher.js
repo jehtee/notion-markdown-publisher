@@ -11,7 +11,6 @@ const MIN_REQUEST_INTERVAL_MS = 350;
 const MAX_BLOCKS = 1000;
 const MAX_RICH_TEXT_LENGTH = 2000;
 const SAFE_URL = /^(https?:\/\/|mailto:)/i;
-const LIST_TYPES = new Set(['bulleted_list_item', 'numbered_list_item']);
 const PRESERVED_TYPES = new Set(['child_page', 'child_database']);
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -24,17 +23,11 @@ function ensureString(value, label) {
 
 export function resolveRepoPath(workspace, relativePath, label) {
   ensureString(relativePath, label);
-  if (path.isAbsolute(relativePath)) {
-    throw new Error(`${label} must be repository-relative: ${relativePath}`);
-  }
-
+  if (path.isAbsolute(relativePath)) throw new Error(`${label} must be repository-relative: ${relativePath}`);
   const root = path.resolve(workspace);
   const resolved = path.resolve(root, relativePath);
   const relative = path.relative(root, resolved);
-  if (relative !== '..' && !relative.startsWith(`..${path.sep}`)) {
-    return resolved;
-  }
-
+  if (relative !== '..' && !relative.startsWith(`..${path.sep}`)) return resolved;
   throw new Error(`${label} escapes the repository: ${relativePath}`);
 }
 
@@ -44,68 +37,43 @@ function parseNotionPath(value, index) {
     : typeof value === 'string'
       ? value.split('/').map((part) => part.trim())
       : [];
-
   if (!parts.length || parts.some((part) => !part)) {
     throw new Error(`pages[${index}].notionPath must be a non-empty slash-delimited string or array.`);
   }
-
   return parts;
 }
 
 export function validateManifest(manifest) {
-  if (!manifest || typeof manifest !== 'object' || Array.isArray(manifest)) {
-    throw new Error('Manifest must be a JSON object.');
-  }
-
+  if (!manifest || typeof manifest !== 'object' || Array.isArray(manifest)) throw new Error('Manifest must be a JSON object.');
   ensureString(manifest.rootPageId, 'rootPageId');
-
-  if (!Array.isArray(manifest.pages) || manifest.pages.length === 0) {
-    throw new Error('Manifest pages must be a non-empty array.');
-  }
-
+  if (!Array.isArray(manifest.pages) || manifest.pages.length === 0) throw new Error('Manifest pages must be a non-empty array.');
   const sources = new Set();
   manifest.pages.forEach((entry, index) => {
     ensureString(entry?.source, `pages[${index}].source`);
     parseNotionPath(entry.notionPath, index);
-
-    if (entry.title !== undefined) {
-      ensureString(entry.title, `pages[${index}].title`);
-    }
-
-    if (entry.pageId !== undefined) {
-      ensureString(entry.pageId, `pages[${index}].pageId`);
-    }
-
-    if (sources.has(entry.source)) {
-      throw new Error(`Duplicate source in manifest: ${entry.source}`);
-    }
-
+    if (entry.title !== undefined) ensureString(entry.title, `pages[${index}].title`);
+    if (entry.pageId !== undefined) ensureString(entry.pageId, `pages[${index}].pageId`);
+    if (sources.has(entry.source)) throw new Error(`Duplicate source in manifest: ${entry.source}`);
     sources.add(entry.source);
   });
-
   return manifest;
 }
 
 export async function readManifest(manifestPath) {
   try {
-    const value = JSON.parse(await fs.readFile(manifestPath, 'utf8'));
-    return validateManifest(value);
+    return validateManifest(JSON.parse(await fs.readFile(manifestPath, 'utf8')));
   } catch (error) {
     throw new Error(`Cannot read manifest ${manifestPath}: ${error.message}`);
   }
 }
 
 function sanitizeRichText(richText, sourcePath) {
-  if (!Array.isArray(richText)) {
-    return;
-  }
-
+  if (!Array.isArray(richText)) return;
   for (const item of richText) {
     const content = item?.text?.content;
     if (typeof content === 'string' && content.length > MAX_RICH_TEXT_LENGTH) {
       throw new Error(`${sourcePath} contains text over Notion's ${MAX_RICH_TEXT_LENGTH}-character limit.`);
     }
-
     const link = item?.text?.link?.url;
     if (link && !SAFE_URL.test(link)) {
       console.log(`::warning file=${sourcePath}::Removed unsupported link target ${link}`);
@@ -115,66 +83,35 @@ function sanitizeRichText(richText, sourcePath) {
 }
 
 function validateAndSanitizeBlocks(blocks, sourcePath) {
-  if (!Array.isArray(blocks)) {
-    throw new Error(`${sourcePath} did not convert to a Notion block array.`);
+  if (!Array.isArray(blocks) || blocks.length > MAX_BLOCKS) {
+    throw new Error(`${sourcePath} exceeds Notion's ${MAX_BLOCKS} block limit.`);
   }
-
-  if (blocks.length > MAX_BLOCKS) {
-    throw new Error(`${sourcePath} exceeds Notion's ${MAX_BLOCKS} top-level block limit.`);
-  }
-
-  let totalBlocks = 0;
-
-  const walk = (block, location, listDepth) => {
-    totalBlocks += 1;
-    if (totalBlocks > MAX_BLOCKS) {
-      throw new Error(`${sourcePath} exceeds Notion's ${MAX_BLOCKS} total block limit.`);
-    }
-
+  let count = 0;
+  const walk = (block, location) => {
+    count += 1;
+    if (count > MAX_BLOCKS) throw new Error(`${sourcePath} exceeds Notion's ${MAX_BLOCKS} block limit.`);
     const type = block?.type;
     const payload = type ? block[type] : undefined;
-    if (!type || !payload) {
-      throw new Error(`${sourcePath} has an invalid block at ${location}.`);
-    }
-
+    if (!type || !payload) throw new Error(`${sourcePath} has an invalid block at ${location}.`);
     sanitizeRichText(payload.rich_text, sourcePath);
-
-    const nextDepth = listDepth + (LIST_TYPES.has(type) ? 1 : 0);
-    if (LIST_TYPES.has(type) && nextDepth > 2) {
-      throw new Error(`${sourcePath} has a list deeper than Notion's two-level request limit at ${location}.`);
-    }
-
     if (Array.isArray(payload.children)) {
-      payload.children.forEach((child, index) => walk(child, `${location}.children[${index}]`, nextDepth));
+      payload.children.forEach((child, index) => walk(child, `${location}.children[${index}]`));
     }
   };
-
-  blocks.forEach((block, index) => walk(block, `blocks[${index}]`, 0));
+  blocks.forEach((block, index) => walk(block, `blocks[${index}]`));
   return blocks;
 }
 
 export function convertMarkdown(markdown, sourcePath) {
   const parserErrors = [];
-  const blocks = markdownToBlocks(markdown, {
-    notionLimits: {
-      truncate: false,
-      onError: (error) => parserErrors.push(error),
-    },
-  });
-
-  if (parserErrors.length > 0) {
-    const details = parserErrors.map((error) => error.message).join('; ');
-    throw new Error(`${sourcePath} exceeds a Notion content limit: ${details}`);
-  }
-
+  const blocks = markdownToBlocks(markdown, {notionLimits: {truncate: false, onError: (error) => parserErrors.push(error)}});
+  if (parserErrors.length) throw new Error(`${sourcePath} exceeds a Notion content limit: ${parserErrors.map((error) => error.message).join('; ')}`);
   return validateAndSanitizeBlocks(blocks, sourcePath);
 }
 
 function chunk(items, size) {
   const result = [];
-  for (let index = 0; index < items.length; index += size) {
-    result.push(items.slice(index, index + size));
-  }
+  for (let index = 0; index < items.length; index += size) result.push(items.slice(index, index + size));
   return result;
 }
 
@@ -183,46 +120,24 @@ class NotionGateway {
     this.notion = notion;
     this.lastRequestAt = 0;
   }
-
   isRetryable(error) {
-    if (!isNotionClientError(error)) {
-      return false;
-    }
-
+    if (!isNotionClientError(error)) return false;
     const status = error.status;
-    if (typeof status === 'number' && (status === 429 || status >= 500)) {
-      return true;
-    }
-
-    const code = String(error.code || '');
-    return [
-      'rate_limited',
-      'service_unavailable',
-      'request_timeout',
-      'response_error',
-    ].includes(code);
+    if (typeof status === 'number' && (status === 429 || status >= 500)) return true;
+    return ['rate_limited', 'service_unavailable', 'request_timeout', 'response_error'].includes(String(error.code || ''));
   }
-
   async call(label, fn) {
     for (let attempt = 0; attempt < MAX_RETRIES; attempt += 1) {
       const waitMs = Math.max(0, MIN_REQUEST_INTERVAL_MS - (Date.now() - this.lastRequestAt));
-      if (waitMs > 0) {
-        await sleep(waitMs);
-      }
-
+      if (waitMs) await sleep(waitMs);
       this.lastRequestAt = Date.now();
-
       try {
         return await fn();
       } catch (error) {
-        if (!this.isRetryable(error) || attempt === MAX_RETRIES - 1) {
-          throw new Error(`${label} failed: ${error.message}`);
-        }
-
+        if (!this.isRetryable(error) || attempt === MAX_RETRIES - 1) throw new Error(`${label} failed: ${error.message}`);
         await sleep((2 ** attempt) * 500);
       }
     }
-
     throw new Error(`${label} failed after retries.`);
   }
 }
@@ -230,105 +145,91 @@ class NotionGateway {
 async function listChildren(gateway, blockId) {
   const results = [];
   let cursor;
-
   do {
-    const response = await gateway.call(`List children for ${blockId}`, () =>
-      gateway.notion.blocks.children.list({
-        block_id: blockId,
-        page_size: PAGE_SIZE,
-        start_cursor: cursor,
-      }),
-    );
-
+    const response = await gateway.call(`List children for ${blockId}`, () => gateway.notion.blocks.children.list({block_id: blockId, page_size: PAGE_SIZE, start_cursor: cursor}));
     results.push(...response.results);
     cursor = response.has_more ? response.next_cursor : undefined;
   } while (cursor);
-
   return results;
+}
+
+function pageTitle(page) {
+  const titleProperty = page.properties?.title;
+  const titleParts = titleProperty?.title || [];
+  if (titleParts.length) return titleParts.map((part) => part.plain_text || part.text?.content || '').join('').trim();
+  return '';
+}
+
+async function findExactDirectChild(gateway, parentId, title) {
+  const children = await listChildren(gateway, parentId);
+  const directMatches = children.filter((block) => block.type === 'child_page' && (block.child_page?.title || '') === title);
+  if (directMatches.length === 1) return directMatches[0].id;
+  if (directMatches.length > 1) throw new Error(`Multiple child pages named ${JSON.stringify(title)} exist below ${parentId}.`);
+
+  let cursor;
+  do {
+    const response = await gateway.call(`Search for direct child ${title}`, () => gateway.notion.search({query: title, filter: {property: 'object', value: 'page'}, page_size: 100, start_cursor: cursor}));
+    const searchMatches = response.results.filter((page) => page.object === 'page' && page.parent?.type === 'page_id' && page.parent.page_id === parentId && pageTitle(page) === title);
+    if (searchMatches.length === 1) return searchMatches[0].id;
+    if (searchMatches.length > 1) throw new Error(`Multiple search matches named ${JSON.stringify(title)} exist below ${parentId}.`);
+    cursor = response.has_more ? response.next_cursor : undefined;
+  } while (cursor);
+
+  return undefined;
 }
 
 const titleRichText = (title) => [{type: 'text', text: {content: title}}];
 
 async function findOrCreatePagePath(gateway, rootPageId, parts) {
   let parentId = rootPageId;
-
   for (const part of parts) {
-    const children = await listChildren(gateway, parentId);
-    const matches = children.filter((block) => block.type === 'child_page' && block.child_page?.title === part);
-
-    if (matches.length > 1) {
-      throw new Error(`Multiple child pages named ${JSON.stringify(part)} exist below ${parentId}.`);
-    }
-
-    if (matches.length === 1) {
-      parentId = matches[0].id;
+    const existingId = await findExactDirectChild(gateway, parentId, part);
+    if (existingId) {
+      parentId = existingId;
       continue;
     }
-
-    const created = await gateway.call(`Create child page ${part}`, () =>
-      gateway.notion.pages.create({
-        parent: {type: 'page_id', page_id: parentId},
-        properties: {
-          title: {type: 'title', title: titleRichText(part)},
-        },
-      }),
-    );
-
+    const created = await gateway.call(`Create child page ${part}`, () => gateway.notion.pages.create({
+      parent: {type: 'page_id', page_id: parentId},
+      properties: {title: {type: 'title', title: titleRichText(part)}},
+    }));
     parentId = created.id;
   }
-
   return parentId;
 }
 
 async function updatePageTitle(gateway, pageId, title) {
-  await gateway.call(`Update title for ${pageId}`, () =>
-    gateway.notion.pages.update({
-      page_id: pageId,
-      properties: {
-        title: {type: 'title', title: titleRichText(title)},
-      },
-    }),
-  );
+  await gateway.call(`Update title for ${pageId}`, () => gateway.notion.pages.update({
+    page_id: pageId,
+    properties: {title: {type: 'title', title: titleRichText(title)}},
+  }));
 }
 
 async function appendBlocks(gateway, pageId, blocks, appendedIds) {
   for (const batch of chunk(blocks, APPEND_BATCH_SIZE)) {
-    const response = await gateway.call(`Append blocks to ${pageId}`, () =>
-      gateway.notion.blocks.children.append({
-        block_id: pageId,
-        children: batch,
-      }),
-    );
-
-    for (const block of response.results || []) {
-      appendedIds.push(block.id);
-    }
+    const response = await gateway.call(`Append blocks to ${pageId}`, () => gateway.notion.blocks.children.append({block_id: pageId, children: batch}));
+    for (const block of response.results || []) appendedIds.push(block.id);
   }
 }
 
 async function archiveBlocks(gateway, blockIds) {
-  for (const blockId of blockIds) {
-    await gateway.call(`Archive block ${blockId}`, () => gateway.notion.blocks.delete({block_id: blockId}));
-  }
+  for (const blockId of blockIds) await gateway.call(`Archive block ${blockId}`, () => gateway.notion.blocks.delete({block_id: blockId}));
 }
 
 async function replacePageBodySafely(gateway, pageId, newBlocks) {
   const existing = await listChildren(gateway, pageId);
   const existingBody = existing.filter((block) => !PRESERVED_TYPES.has(block.type));
   const appendedIds = [];
-
   try {
     await appendBlocks(gateway, pageId, newBlocks, appendedIds);
     await archiveBlocks(gateway, existingBody.map((block) => block.id));
   } catch (error) {
-    if (appendedIds.length > 0) {
+    if (appendedIds.length) {
       try {
         await archiveBlocks(gateway, appendedIds);
       } catch (rollbackError) {
         console.log(`::warning::Rollback cleanup failed after publish error: ${rollbackError.message}`);
       }
     }
-
     throw error;
   }
 }
@@ -337,27 +238,20 @@ export async function publishManifest({manifest, workspace, notion}) {
   validateManifest(manifest);
   const gateway = new NotionGateway(notion);
   let manifestChanged = false;
-
   for (const [index, entry] of manifest.pages.entries()) {
     const pathParts = parseNotionPath(entry.notionPath, index);
     const sourcePath = resolveRepoPath(workspace, entry.source, `pages[${index}].source`);
-    const markdown = await fs.readFile(sourcePath, 'utf8');
-    const blocks = convertMarkdown(markdown, entry.source);
-
+    const blocks = convertMarkdown(await fs.readFile(sourcePath, 'utf8'), entry.source);
     const previousPageId = entry.pageId?.trim();
-    const pageId = previousPageId || (await findOrCreatePagePath(gateway, manifest.rootPageId.trim(), pathParts));
+    const pageId = previousPageId || await findOrCreatePagePath(gateway, manifest.rootPageId.trim(), pathParts);
     const title = entry.title?.trim() || pathParts.at(-1);
-
     await updatePageTitle(gateway, pageId, title);
     await replacePageBodySafely(gateway, pageId, blocks);
-
     if (!previousPageId) {
       entry.pageId = pageId;
       manifestChanged = true;
     }
-
     console.log(`Published ${entry.source} -> ${pageId}`);
   }
-
   return {manifestChanged};
 }
