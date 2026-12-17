@@ -124,9 +124,76 @@ test('relative links are sanitized and page still publishes', async () => {
   assert.equal(richText.some((item) => item?.text?.link?.url), false);
 });
 
-test('nested list depth over two levels is rejected', () => {
+test('lists nested three levels deep are accepted, four are rejected', () => {
+  assert.doesNotThrow(() => convertMarkdown('- a\n  - b\n    - c', 'docs/ok.md'));
   assert.throws(
-    () => convertMarkdown('- a\n  - b\n    - c', 'docs/deep.md'),
-    /deeper than Notion's two-level request limit/,
+    () => convertMarkdown('- a\n  - b\n    - c\n      - d', 'docs/deep.md'),
+    /more than two levels deep/,
   );
+});
+
+function layoutMock(rootChildren) {
+  const children = new Map(Object.entries(rootChildren));
+  const created = [];
+  return {
+    created,
+    client: {
+      pages: {
+        create: async ({parent, properties}) => {
+          const id = `new-${created.length + 1}`;
+          created.push({id, parent: parent.page_id, title: properties.title.title[0].text.content});
+          return {id};
+        },
+        update: async ({page_id}) => ({id: page_id}),
+      },
+      blocks: {
+        children: {
+          list: async ({block_id}) => ({results: children.get(block_id) || [], has_more: false, next_cursor: null}),
+          append: async ({children: blocks}) => ({results: blocks.map((_, index) => ({id: `appended-${index}`}))}),
+        },
+        delete: async ({block_id}) => ({id: block_id}),
+      },
+    },
+  };
+}
+
+test('finds an existing page placed inside a column layout instead of creating a duplicate', async () => {
+  const dir = await tempDir();
+  await fs.writeFile(path.join(dir, 'migration.md'), '# Migration', 'utf8');
+  const notion = layoutMock({
+    'root-page': [
+      {id: 'heading', type: 'heading_1', has_children: false},
+      {id: 'columns', type: 'column_list', has_children: true},
+    ],
+    columns: [
+      {id: 'col-left', type: 'column', has_children: true},
+      {id: 'col-right', type: 'column', has_children: true},
+    ],
+    'col-left': [],
+    'col-right': [{id: 'existing-page', type: 'child_page', has_children: true, child_page: {title: 'ISPA - Migration'}}],
+    'existing-page': [{id: 'nested-page', type: 'child_page', has_children: false, child_page: {title: 'ISPA - Migration'}}],
+  });
+  const manifest = {rootPageId: 'root-page', pages: [{source: 'migration.md', notionPath: 'ISPA - Migration'}]};
+
+  await publishManifest({manifest, workspace: dir, notion: notion.client});
+
+  assert.deepEqual(notion.created, []);
+  assert.equal(manifest.pages[0].pageId, 'existing-page');
+});
+
+test('refuses to guess when two pages share a title', async () => {
+  const dir = await tempDir();
+  await fs.writeFile(path.join(dir, 'migration.md'), '# Migration', 'utf8');
+  const notion = layoutMock({
+    'root-page': [
+      {id: 'columns', type: 'column_list', has_children: true},
+      {id: 'dupe', type: 'child_page', has_children: false, child_page: {title: 'ISPA - Migration'}},
+    ],
+    columns: [{id: 'col', type: 'column', has_children: true}],
+    col: [{id: 'original', type: 'child_page', has_children: false, child_page: {title: 'ISPA - Migration'}}],
+  });
+  const manifest = {rootPageId: 'root-page', pages: [{source: 'migration.md', notionPath: 'ISPA - Migration'}]};
+
+  await assert.rejects(() => publishManifest({manifest, workspace: dir, notion: notion.client}), /Multiple pages named/);
+  assert.deepEqual(notion.created, []);
 });

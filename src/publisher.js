@@ -87,7 +87,11 @@ function validateAndSanitizeBlocks(blocks, sourcePath) {
     throw new Error(`${sourcePath} exceeds Notion's ${MAX_BLOCKS} block limit.`);
   }
   let count = 0;
-  const walk = (block, location) => {
+  // Notion accepts at most two levels of nested children in one append request.
+  const walk = (block, location, nesting = 0) => {
+    if (nesting > 2) {
+      throw new Error(`${sourcePath} nests content more than two levels deep at ${location}; Notion rejects that in one request.`);
+    }
     count += 1;
     if (count > MAX_BLOCKS) throw new Error(`${sourcePath} exceeds Notion's ${MAX_BLOCKS} block limit.`);
     const type = block?.type;
@@ -95,7 +99,7 @@ function validateAndSanitizeBlocks(blocks, sourcePath) {
     if (!type || !payload) throw new Error(`${sourcePath} has an invalid block at ${location}.`);
     sanitizeRichText(payload.rich_text, sourcePath);
     if (Array.isArray(payload.children)) {
-      payload.children.forEach((child, index) => walk(child, `${location}.children[${index}]`));
+      payload.children.forEach((child, index) => walk(child, `${location}.children[${index}]`, nesting + 1));
     }
   };
   blocks.forEach((block, index) => walk(block, `blocks[${index}]`));
@@ -153,29 +157,34 @@ async function listChildren(gateway, blockId) {
   return results;
 }
 
-function pageTitle(page) {
-  const titleProperty = page.properties?.title;
-  const titleParts = titleProperty?.title || [];
-  if (titleParts.length) return titleParts.map((part) => part.plain_text || part.text?.content || '').join('').trim();
-  return '';
+// Notion shows a page inside a column, toggle or callout as part of the parent page,
+// but the API lists it as a child of that layout block, not of the page itself.
+// Look through layout blocks (never into other pages) so those pages are found.
+const MAX_LAYOUT_DEPTH = 4;
+
+async function collectChildPages(gateway, blockId, depth = 0, found = []) {
+  for (const block of await listChildren(gateway, blockId)) {
+    if (block.type === 'child_page') {
+      found.push({id: block.id, title: block.child_page?.title || ''});
+    } else if (block.has_children && block.type !== 'child_database' && depth < MAX_LAYOUT_DEPTH) {
+      await collectChildPages(gateway, block.id, depth + 1, found);
+    }
+  }
+  return found;
 }
 
-async function findExactDirectChild(gateway, parentId, title) {
-  const children = await listChildren(gateway, parentId);
-  const directMatches = children.filter((block) => block.type === 'child_page' && (block.child_page?.title || '') === title);
-  if (directMatches.length === 1) return directMatches[0].id;
-  if (directMatches.length > 1) throw new Error(`Multiple child pages named ${JSON.stringify(title)} exist below ${parentId}.`);
+const normalizeTitle = (title) => title.normalize('NFC').replace(/\s+/g, ' ').trim();
 
-  let cursor;
-  do {
-    const response = await gateway.call(`Search for direct child ${title}`, () => gateway.notion.search({query: title, filter: {property: 'object', value: 'page'}, page_size: 100, start_cursor: cursor}));
-    const searchMatches = response.results.filter((page) => page.object === 'page' && page.parent?.type === 'page_id' && page.parent.page_id === parentId && pageTitle(page) === title);
-    if (searchMatches.length === 1) return searchMatches[0].id;
-    if (searchMatches.length > 1) throw new Error(`Multiple search matches named ${JSON.stringify(title)} exist below ${parentId}.`);
-    cursor = response.has_more ? response.next_cursor : undefined;
-  } while (cursor);
-
-  return undefined;
+async function findChildPage(gateway, parentId, title) {
+  const wanted = normalizeTitle(title);
+  const matches = (await collectChildPages(gateway, parentId)).filter((page) => normalizeTitle(page.title) === wanted);
+  if (matches.length > 1) {
+    throw new Error(
+      `Multiple pages named ${JSON.stringify(title)} exist inside ${parentId}: ${matches.map((page) => page.id).join(', ')}. ` +
+        'Archive the extra page in Notion or set pageId in the manifest.',
+    );
+  }
+  return matches[0]?.id;
 }
 
 const titleRichText = (title) => [{type: 'text', text: {content: title}}];
@@ -183,11 +192,12 @@ const titleRichText = (title) => [{type: 'text', text: {content: title}}];
 async function findOrCreatePagePath(gateway, rootPageId, parts) {
   let parentId = rootPageId;
   for (const part of parts) {
-    const existingId = await findExactDirectChild(gateway, parentId, part);
+    const existingId = await findChildPage(gateway, parentId, part);
     if (existingId) {
       parentId = existingId;
       continue;
     }
+    console.log(`::notice::Creating Notion page ${JSON.stringify(part)} inside ${parentId} (no existing page with that title was found).`);
     const created = await gateway.call(`Create child page ${part}`, () => gateway.notion.pages.create({
       parent: {type: 'page_id', page_id: parentId},
       properties: {title: {type: 'title', title: titleRichText(part)}},
