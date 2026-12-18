@@ -26,6 +26,8 @@ Edits made in Notion to a published page are overwritten by the next run.
 
 Instead of `parent-page-id` and `project-page-title`, you can give `project-page-id` directly.
 
+Repositories set up with the older `.notion-markdown/pages.json` keep working without changes: when the workflow doesn't set the page inputs, the action takes the parent page from `rootPageId`, and the project page from `projectPage` or the first part of the first `notionPath`. The rest of that file is ignored; the `publish/` folder decides what is published.
+
 ## Limits
 
 - Files are uploaded one at a time, up to 20 MB each.

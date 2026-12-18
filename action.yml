@@ -22,6 +22,10 @@ inputs:
     description: ID of this repository's project page. Use instead of parent-page-id and project-page-title.
     required: false
     default: ''
+  manifest:
+    description: Older setups only. File with rootPageId (and optionally projectPage) used when the page inputs above are not set.
+    required: false
+    default: .notion-markdown/pages.json
   publish-dir:
     description: Folder whose .md and .pdf files are published.
     required: false
@@ -45,5 +49,6 @@ runs:
         PROJECT_PAGE_TITLE: ${{ inputs.project-page-title }}
         PROJECT_PAGE_ID: ${{ inputs.project-page-id }}
         PUBLISH_DIR: ${{ inputs.publish-dir }}
+        NOTION_MARKDOWN_MANIFEST: ${{ inputs.manifest }}
         FORCE: ${{ inputs.force }}
       run: node "${{ github.action_path }}/src/index.js"
