@@ -3,71 +3,88 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import {convertMarkdown, publishManifest, readManifest, resolveRepoPath} from '../src/publisher.js';
+import {convertMarkdown, findPublishFiles, parseMarker, publishFolder, resolveRepoPath} from '../src/publisher.js';
 
-async function tempDir() {
-  return fs.mkdtemp(path.join(os.tmpdir(), 'notion-publisher-'));
+const PNG = Buffer.from('89504e470d0a1a0a', 'hex');
+
+async function repo(files) {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'notion-publisher-'));
+  for (const [name, content] of Object.entries(files)) {
+    await fs.mkdir(path.dirname(path.join(dir, name)), {recursive: true});
+    await fs.writeFile(path.join(dir, name), content);
+  }
+  return dir;
 }
 
-function createNotionMock() {
-  let nextId = 0;
-  const pages = new Map();
-
-  const newId = (prefix) => {
-    nextId += 1;
-    return `${prefix}-${nextId}`;
+// In-memory Notion: every block (pages included) has an id and a list of children.
+function notionMock(initial = {}) {
+  let next = 0;
+  const children = new Map(Object.entries(initial));
+  const blocks = new Map();
+  const trashed = new Set();
+  const uploads = [];
+  const calls = {create: 0, append: 0};
+  for (const list of children.values()) for (const block of list) blocks.set(block.id, block);
+  const kids = (id) => {
+    if (!children.has(id)) children.set(id, []);
+    return children.get(id);
   };
-
-  const ensurePage = (pageId) => {
-    if (!pages.has(pageId)) {
-      pages.set(pageId, {title: '', children: []});
-    }
-
-    return pages.get(pageId);
+  const store = (parentId, block) => {
+    const id = block.id || `b${++next}`;
+    const payload = block[block.type] || {};
+    const {children: nested, ...rest} = payload;
+    const stored = {id, type: block.type, has_children: Boolean(nested?.length), [block.type]: rest};
+    blocks.set(id, stored);
+    kids(parentId).push(stored);
+    for (const child of nested || []) store(id, child);
+    return stored;
   };
-
-  ensurePage('root-page');
-
   return {
-    pages,
+    children, blocks, trashed, uploads, calls,
+    kids,
+    titles: (id) => kids(id).filter((block) => block.type === 'child_page' && !trashed.has(block.id)).map((block) => block.child_page.title),
     client: {
       pages: {
         create: async ({parent, properties}) => {
-          const pageId = newId('page');
+          calls.create += 1;
           const title = properties.title.title[0].text.content;
-          ensurePage(pageId).title = title;
-          ensurePage(parent.page_id).children.push({
-            id: newId('block'),
-            type: 'child_page',
-            child_page: {title},
-          });
-          return {id: pageId};
+          return store(parent.page_id, {type: 'child_page', child_page: {title}});
         },
-        update: async ({page_id, properties}) => {
-          ensurePage(page_id).title = properties.title.title[0].text.content;
+        update: async ({page_id, in_trash}) => {
+          if (in_trash) {
+            trashed.add(page_id);
+            for (const list of children.values()) {
+              const index = list.findIndex((block) => block.id === page_id);
+              if (index >= 0) list.splice(index, 1);
+            }
+          }
           return {id: page_id};
+        },
+      },
+      fileUploads: {
+        create: async ({filename, content_type}) => {
+          const upload = {id: `upload-${uploads.length + 1}`, filename, content_type};
+          uploads.push(upload);
+          return upload;
+        },
+        send: async ({file_upload_id, file}) => {
+          const upload = uploads.find((item) => item.id === file_upload_id);
+          upload.bytes = file.data.size;
+          return {id: file_upload_id, status: 'uploaded'};
         },
       },
       blocks: {
         children: {
-          list: async ({block_id}) => ({
-            results: ensurePage(block_id).children,
-            has_more: false,
-            next_cursor: null,
-          }),
-          append: async ({block_id, children}) => {
-            const created = children.map((child) => ({...child, id: newId('append')}));
-            ensurePage(block_id).children.push(...created);
-            return {results: created};
+          list: async ({block_id}) => ({results: [...kids(block_id)], has_more: false, next_cursor: null}),
+          append: async ({block_id, children: added}) => {
+            calls.append += 1;
+            return {results: added.map((block) => store(block_id, block))};
           },
         },
         delete: async ({block_id}) => {
-          for (const page of pages.values()) {
-            const index = page.children.findIndex((child) => child.id === block_id);
-            if (index >= 0) {
-              page.children.splice(index, 1);
-              return {id: block_id};
-            }
+          for (const list of children.values()) {
+            const index = list.findIndex((block) => block.id === block_id);
+            if (index >= 0) list.splice(index, 1);
           }
           return {id: block_id};
         },
@@ -76,124 +93,135 @@ function createNotionMock() {
   };
 }
 
+const run = (notion, workspace, extra = {}) =>
+  publishFolder({notion: notion.client, workspace, projectPageId: 'project', ...extra});
+
 test('resolveRepoPath rejects traversal', () => {
   assert.throws(() => resolveRepoPath('/repo', '../outside.md', 'source'), /escapes/);
 });
 
-test('readManifest validates required fields', async () => {
-  const dir = await tempDir();
-  await fs.writeFile(path.join(dir, 'pages.json'), JSON.stringify({rootPageId: '', pages: []}), 'utf8');
-  await assert.rejects(() => readManifest(path.join(dir, 'pages.json')), /rootPageId/);
+test('only .md and .pdf files directly in the publish folder are published, titled by filename', async () => {
+  const dir = await repo({
+    'publish/vision-trg.md': '# Vision',
+    'publish/proposal-01.pdf': '%PDF',
+    'publish/road-map.png': PNG,
+    'publish/images/nested.md': '# Not published',
+    'notes.md': '# Not published',
+  });
+  const files = await findPublishFiles(dir, 'publish');
+  assert.deepEqual(files.map((file) => [file.title, file.kind, file.source]), [
+    ['proposal-01', 'pdf', 'publish/proposal-01.pdf'],
+    ['vision-trg', 'markdown', 'publish/vision-trg.md'],
+  ]);
 });
 
-test('publishManifest creates missing page and stores pageId', async () => {
-  const dir = await tempDir();
-  await fs.mkdir(path.join(dir, 'docs'), {recursive: true});
-  await fs.writeFile(path.join(dir, 'docs', 'overview.md'), '# Overview\n\nHello **world**.', 'utf8');
-
-  const manifest = {
-    rootPageId: 'root-page',
-    pages: [{source: 'docs/overview.md', notionPath: 'Client/Overview'}],
-  };
-
-  const notion = createNotionMock();
-  const result = await publishManifest({manifest, workspace: dir, notion: notion.client});
-
-  assert.equal(result.manifestChanged, true);
-  assert.equal(typeof manifest.pages[0].pageId, 'string');
-});
-
-test('relative links are sanitized and page still publishes', async () => {
-  const dir = await tempDir();
-  await fs.mkdir(path.join(dir, 'docs'), {recursive: true});
-  await fs.writeFile(path.join(dir, 'docs', 'links.md'), '[local](./other.md)', 'utf8');
-
-  const manifest = {
-    rootPageId: 'root-page',
-    pages: [{source: 'docs/links.md', notionPath: 'Client/Links'}],
-  };
-
-  const notion = createNotionMock();
-  await publishManifest({manifest, workspace: dir, notion: notion.client});
-
-  const page = notion.pages.get(manifest.pages[0].pageId);
-  const paragraph = page.children.find((block) => block.type === 'paragraph');
-  assert.ok(paragraph);
-  const richText = paragraph.paragraph.rich_text;
-  assert.equal(richText.some((item) => item?.text?.content === 'local'), true);
-  assert.equal(richText.some((item) => item?.text?.link?.url), false);
+test('relative links become plain text', () => {
+  const blocks = convertMarkdown('See [other](./other.md) and [site](https://example.com).', 'a.md');
+  const runs = blocks[0].paragraph.rich_text;
+  assert.equal(runs.find((item) => item.text.content === 'other').text.link, undefined);
+  assert.equal(runs.find((item) => item.text.content === 'site').text.link.url, 'https://example.com');
 });
 
 test('lists nested three levels deep are accepted, four are rejected', () => {
-  assert.doesNotThrow(() => convertMarkdown('- a\n  - b\n    - c', 'docs/ok.md'));
-  assert.throws(
-    () => convertMarkdown('- a\n  - b\n    - c\n      - d', 'docs/deep.md'),
-    /more than two levels deep/,
-  );
+  assert.doesNotThrow(() => convertMarkdown('- a\n  - b\n    - c', 'ok.md'));
+  assert.throws(() => convertMarkdown('- a\n  - b\n    - c\n      - d', 'deep.md'), /more than two levels deep/);
 });
 
-function layoutMock(rootChildren) {
-  const children = new Map(Object.entries(rootChildren));
-  const created = [];
-  return {
-    created,
-    client: {
-      pages: {
-        create: async ({parent, properties}) => {
-          const id = `new-${created.length + 1}`;
-          created.push({id, parent: parent.page_id, title: properties.title.title[0].text.content});
-          return {id};
-        },
-        update: async ({page_id}) => ({id: page_id}),
-      },
-      blocks: {
-        children: {
-          list: async ({block_id}) => ({results: children.get(block_id) || [], has_more: false, next_cursor: null}),
-          append: async ({children: blocks}) => ({results: blocks.map((_, index) => ({id: `appended-${index}`}))}),
-        },
-        delete: async ({block_id}) => ({id: block_id}),
-      },
-    },
-  };
-}
-
-test('finds an existing page placed inside a column layout instead of creating a duplicate', async () => {
-  const dir = await tempDir();
-  await fs.writeFile(path.join(dir, 'migration.md'), '# Migration', 'utf8');
-  const notion = layoutMock({
-    'root-page': [
-      {id: 'heading', type: 'heading_1', has_children: false},
-      {id: 'columns', type: 'column_list', has_children: true},
-    ],
-    columns: [
-      {id: 'col-left', type: 'column', has_children: true},
-      {id: 'col-right', type: 'column', has_children: true},
-    ],
-    'col-left': [],
-    'col-right': [{id: 'existing-page', type: 'child_page', has_children: true, child_page: {title: 'ISPA - Migration'}}],
-    'existing-page': [{id: 'nested-page', type: 'child_page', has_children: false, child_page: {title: 'ISPA - Migration'}}],
+test('publishes a page with its local image uploaded to Notion', async () => {
+  const dir = await repo({
+    'publish/vision-trg.md': '# TRG Roadmap\n\n![TRG and ISPA roadmap](road-map-01.png)\n\n![Shot](../shots/login%20page.png)\n\n![Remote](https://example.com/a.png)',
+    'publish/road-map-01.png': PNG,
+    'shots/login page.png': PNG,
   });
-  const manifest = {rootPageId: 'root-page', pages: [{source: 'migration.md', notionPath: 'ISPA - Migration'}]};
+  const notion = notionMock();
+  await run(notion, dir);
 
-  await publishManifest({manifest, workspace: dir, notion: notion.client});
+  assert.deepEqual(notion.titles('project'), ['vision-trg']);
+  const pageId = notion.kids('project')[0].id;
+  const images = notion.kids(pageId).filter((block) => block.type === 'image');
+  assert.equal(images.length, 3);
+  assert.deepEqual(images[0].image.file_upload, {id: 'upload-1'});
+  assert.equal(images[0].image.caption[0].text.content, 'TRG and ISPA roadmap');
+  assert.deepEqual(images[1].image.file_upload, {id: 'upload-2'});
+  assert.equal(images[2].image.external.url, 'https://example.com/a.png');
+  assert.deepEqual(notion.uploads.map((upload) => [upload.filename, upload.content_type]), [
+    ['road-map-01.png', 'image/png'],
+    ['login page.png', 'image/png'],
+  ]);
+  const marker = parseMarker(notion.kids(pageId).at(-1).paragraph.rich_text[0].text.content);
+  assert.equal(marker.source, 'publish/vision-trg.md');
+});
 
-  assert.deepEqual(notion.created, []);
-  assert.equal(manifest.pages[0].pageId, 'existing-page');
+test('a missing image stops the run before anything in Notion changes', async () => {
+  const dir = await repo({'publish/a.md': '# A', 'publish/b.md': '![x](missing.png)'});
+  const notion = notionMock();
+  await assert.rejects(() => run(notion, dir), /missing\.png not found/);
+  assert.equal(notion.calls.create, 0);
+  assert.equal(notion.calls.append, 0);
+});
+
+test('unchanged files are skipped on the next run; changed files are republished', async () => {
+  const dir = await repo({'publish/a.md': '# A\n\n![i](i.png)', 'publish/i.png': PNG});
+  const notion = notionMock();
+  await run(notion, dir);
+  const appends = notion.calls.append;
+  await run(notion, dir);
+  assert.equal(notion.calls.append, appends);
+  assert.equal(notion.uploads.length, 1);
+
+  await fs.writeFile(path.join(dir, 'publish/i.png'), Buffer.concat([PNG, Buffer.from('changed')]));
+  await run(notion, dir);
+  assert.equal(notion.uploads.length, 2);
+  const pageId = notion.kids('project')[0].id;
+  assert.equal(notion.kids(pageId).filter((block) => block.type === 'image').length, 1);
+});
+
+test('PDFs become file links on the project page and are replaced, not duplicated', async () => {
+  const dir = await repo({'publish/proposal-01.pdf': '%PDF-1'});
+  const notion = notionMock({project: [{id: 'own', type: 'paragraph', paragraph: {rich_text: [{plain_text: 'My notes'}]}}]});
+  await run(notion, dir);
+  await fs.writeFile(path.join(dir, 'publish/proposal-01.pdf'), '%PDF-2');
+  await run(notion, dir);
+
+  const files = notion.kids('project').filter((block) => block.type === 'file');
+  assert.equal(files.length, 1);
+  assert.equal(files[0].file.name, 'proposal-01.pdf');
+  assert.equal(notion.uploads.at(-1).content_type, 'application/pdf');
+  assert.equal(notion.kids('project')[0].id, 'own');
+});
+
+test('files removed from the publish folder are removed from Notion; other pages are left alone', async () => {
+  const dir = await repo({'publish/a.md': '# A', 'publish/b.md': '# B', 'publish/c.pdf': '%PDF'});
+  const notion = notionMock({project: [{id: 'mine', type: 'child_page', has_children: false, child_page: {title: 'My own page'}}]});
+  await run(notion, dir);
+  assert.deepEqual(notion.titles('project'), ['My own page', 'a', 'b']);
+
+  await fs.rm(path.join(dir, 'publish/b.md'));
+  await fs.rm(path.join(dir, 'publish/c.pdf'));
+  await run(notion, dir);
+  assert.deepEqual(notion.titles('project'), ['My own page', 'a']);
+  assert.equal(notion.kids('project').some((block) => block.type === 'file'), false);
+});
+
+test('finds the project page inside a column layout instead of creating a duplicate', async () => {
+  const dir = await repo({'publish/a.md': '# A'});
+  const notion = notionMock({
+    home: [{id: 'columns', type: 'column_list', has_children: true, column_list: {}}],
+    columns: [{id: 'col', type: 'column', has_children: true, column: {}}],
+    col: [{id: 'existing', type: 'child_page', has_children: false, child_page: {title: 'TRG - 00 - Roadmap'}}],
+  });
+  const result = await publishFolder({notion: notion.client, workspace: dir, parentPageId: 'home', projectPageTitle: 'TRG - 00 - Roadmap'});
+  assert.equal(result.projectPageId, 'existing');
+  assert.deepEqual(notion.titles('existing'), ['a']);
 });
 
 test('refuses to guess when two pages share a title', async () => {
-  const dir = await tempDir();
-  await fs.writeFile(path.join(dir, 'migration.md'), '# Migration', 'utf8');
-  const notion = layoutMock({
-    'root-page': [
-      {id: 'columns', type: 'column_list', has_children: true},
-      {id: 'dupe', type: 'child_page', has_children: false, child_page: {title: 'ISPA - Migration'}},
+  const dir = await repo({'publish/a.md': '# A'});
+  const notion = notionMock({
+    project: [
+      {id: 'p1', type: 'child_page', has_children: false, child_page: {title: 'a'}},
+      {id: 'p2', type: 'child_page', has_children: false, child_page: {title: 'a'}},
     ],
-    columns: [{id: 'col', type: 'column', has_children: true}],
-    col: [{id: 'original', type: 'child_page', has_children: false, child_page: {title: 'ISPA - Migration'}}],
   });
-  const manifest = {rootPageId: 'root-page', pages: [{source: 'migration.md', notionPath: 'ISPA - Migration'}]};
-
-  await assert.rejects(() => publishManifest({manifest, workspace: dir, notion: notion.client}), /Multiple pages named/);
-  assert.deepEqual(notion.created, []);
+  await assert.rejects(() => run(notion, dir), /Multiple pages named "a"/);
 });

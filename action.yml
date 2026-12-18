@@ -1,5 +1,5 @@
 name: Notion Markdown Publisher
-description: Publish selected Markdown files below a Notion root page.
+description: Publish the Markdown files (with their images) and PDFs in a repository folder to a Notion project page.
 author: jehtee
 
 branding:
@@ -7,18 +7,29 @@ branding:
   color: blue
 
 inputs:
-  manifest:
-    description: Manifest path relative to the project repository.
-    required: false
-    default: .notion-markdown/pages.json
   notion-token:
     description: Notion integration token from an encrypted Actions secret.
     required: true
-
-outputs:
-  manifest-changed:
-    description: Whether generated page IDs changed the manifest.
-    value: ${{ steps.publish.outputs.manifest-changed }}
+  parent-page-id:
+    description: ID of the Notion page that holds the project page. Used with project-page-title.
+    required: false
+    default: ''
+  project-page-title:
+    description: Title of this repository's project page. Found inside parent-page-id, or created there.
+    required: false
+    default: ''
+  project-page-id:
+    description: ID of this repository's project page. Use instead of parent-page-id and project-page-title.
+    required: false
+    default: ''
+  publish-dir:
+    description: Folder whose .md and .pdf files are published.
+    required: false
+    default: publish
+  force:
+    description: Set to true to republish every file even if it has not changed.
+    required: false
+    default: 'false'
 
 runs:
   using: composite
@@ -26,10 +37,13 @@ runs:
     - name: Install locked dependencies
       shell: bash
       run: npm ci --ignore-scripts --omit=dev --no-audit --no-fund --prefix "${{ github.action_path }}"
-    - name: Publish selected Markdown
-      id: publish
+    - name: Publish to Notion
       shell: bash
       env:
         NOTION_TOKEN: ${{ inputs.notion-token }}
-        NOTION_MARKDOWN_MANIFEST: ${{ inputs.manifest }}
+        PARENT_PAGE_ID: ${{ inputs.parent-page-id }}
+        PROJECT_PAGE_TITLE: ${{ inputs.project-page-title }}
+        PROJECT_PAGE_ID: ${{ inputs.project-page-id }}
+        PUBLISH_DIR: ${{ inputs.publish-dir }}
+        FORCE: ${{ inputs.force }}
       run: node "${{ github.action_path }}/src/index.js"

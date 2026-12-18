@@ -1,25 +1,21 @@
-import fs from 'node:fs/promises';
 import path from 'node:path';
 import {Client} from '@notionhq/client';
-import {publishManifest, readManifest, resolveRepoPath} from './publisher.js';
+import {publishFolder} from './publisher.js';
 
-const workspace = path.resolve(process.env.GITHUB_WORKSPACE || process.cwd());
-const manifestInput = process.env.NOTION_MARKDOWN_MANIFEST || '.notion-markdown/pages.json';
-const manifestPath = resolveRepoPath(workspace, manifestInput, 'manifest path');
-const token = (process.env.NOTION_TOKEN || '').trim();
-
+const env = (name) => (process.env[name] || '').trim();
+const token = env('NOTION_TOKEN');
 if (!token) {
   throw new Error('NOTION_TOKEN is required. Pass it from an encrypted Actions secret.');
 }
 
-const notion = new Client({auth: token, retry: false});
-const manifest = await readManifest(manifestPath);
-const {manifestChanged} = await publishManifest({manifest, workspace, notion});
+const result = await publishFolder({
+  notion: new Client({auth: token, retry: false}),
+  workspace: path.resolve(process.env.GITHUB_WORKSPACE || process.cwd()),
+  publishDir: env('PUBLISH_DIR') || 'publish',
+  projectPageId: env('PROJECT_PAGE_ID'),
+  parentPageId: env('PARENT_PAGE_ID'),
+  projectPageTitle: env('PROJECT_PAGE_TITLE'),
+  force: env('FORCE') === 'true',
+});
 
-if (manifestChanged) {
-  await fs.writeFile(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`, 'utf8');
-}
-
-if (process.env.GITHUB_OUTPUT) {
-  await fs.appendFile(process.env.GITHUB_OUTPUT, `manifest-changed=${manifestChanged ? 'true' : 'false'}\n`);
-}
+console.log(`Done: ${result.published} file(s) in the publish folder, project page ${result.projectPageId}.`);

@@ -1,58 +1,39 @@
 # Notion Markdown Publisher
 
-## Goal
+A GitHub Action that publishes a repository's `publish/` folder to a Notion project page. GitHub is the source of truth.
 
-Publish selected Markdown files from a GitHub repository to dedicated Notion pages while keeping GitHub as the source of truth.
+## What it does
 
-## Purpose
+- Every `.md` file directly in `publish/` becomes a Notion page inside the project page, titled with the file name (`vision-trg.md` becomes the page `vision-trg`).
+- Images the Markdown references, such as `![Roadmap](road-map-01.png)`, are uploaded to Notion, so they display even when the repository is private. Paths are relative to the Markdown file and can point anywhere in the repository. The alt text becomes the image caption. Images on the web (`https://…`) are linked as they are.
+- Every `.pdf` file directly in `publish/` is uploaded and shown as a file link (not a preview) at the bottom of the project page.
+- Removing a file from `publish/` removes its page (to the Notion trash) or its file link on the next run.
+- Files that have not changed since the last run are skipped.
+- Subfolders of `publish/` are for assets such as images. Their files are not published as pages.
 
-This repository is a reusable Action only. Each project repository controls its own manifest, selected files, page mappings, root page, and encrypted `NOTION_TOKEN` secret.
+Each published page ends with a gray line, `Published from GitHub: <path> · <version>`. The action uses this line to recognize the pages and files it manages. It never edits or removes pages or files without it, so you can keep your own pages and notes on the project page.
 
-## Plan
+Edits made in Notion to a published page are overwritten by the next run.
 
-1. A project repository defines `.notion-markdown/pages.json` with one `rootPageId` and explicit source-to-path mappings.
-2. A project workflow calls this action and passes `NOTION_TOKEN` from Actions secrets.
-3. The action validates content against Notion limits before writes.
-4. Missing path pages are created beneath the configured root page.
-5. Generated page IDs are written back to the project manifest.
+## Set up a project repository
 
-## Implementation
+1. In Notion, create an internal integration, and share the page that holds your project pages with it (••• → Connections).
+2. In the repository, add the integration token as the Actions secret `NOTION_TOKEN` (Settings → Secrets and variables → Actions).
+3. Copy [`examples/sync-notion.yml`](examples/sync-notion.yml) to `.github/workflows/sync-notion.yml` and set:
+   - `parent-page-id`: the ID of the Notion page that holds the project pages (the last 32 characters of its link).
+   - `project-page-title`: the title of this repository's project page. If no page with that title exists inside the parent page, it is created. Pages inside columns or toggles are found too.
+4. Put files in `publish/` and push. To republish everything, run the workflow by hand with **force** checked.
 
-- `action.yml`: composite action contract and `manifest-changed` output.
-- `src/index.js`: runtime entrypoint.
-- `src/publisher.js`: validation, sanitization, path containment, Notion write flow, and retry behavior.
-- `test/publisher.test.js`: behavior tests for safe publishing and limits.
+Instead of `parent-page-id` and `project-page-title`, you can give `project-page-id` directly.
 
-### Safety behavior
+## Limits
 
-- Notion token is read from an encrypted Actions secret.
-- Repository path traversal is blocked.
-- Relative and unsupported links are sanitized in-place (text kept, link removed) with `::warning` output.
-- Nested lists deeper than two levels are rejected before writes.
-- Existing child pages/databases are preserved while page body content is replaced.
-- Replacement appends new blocks before archiving old blocks; on append failure, already-appended blocks are rolled back.
-- Requests are throttled and retried for transient/rate-limit failures in `NotionGateway`.
-- Notion SDK retries are disabled (`retry: false`) to avoid duplicate retry loops.
+- Files are uploaded one at a time, up to 20 MB each.
+- Lists nested more than three levels deep stop the run with a message naming the file.
+- Text longer than 2,000 characters in one paragraph stops the run.
+- Links to other files in the repository are shown as plain text, with a warning in the run log.
+- If a file can't be converted or an image is missing, the run stops before anything in Notion changes.
 
-## Manifest example
+## Development
 
-```json
-{
-  "rootPageId": "replace-with-project-root-page-id",
-  "pages": [
-    {
-      "source": "docs/client-overview.md",
-      "notionPath": "Client Documents/Overview",
-      "title": "Project Overview"
-    }
-  ]
-}
-```
-
-## Consumer setup
-
-Copy `examples/sync-notion.yml` into the project repository as `.github/workflows/sync-notion.yml`, and `examples/pages.json` into `.notion-markdown/pages.json`.
-
-## Local boundary
-
-This action runs in GitHub Actions runners. No code is installed on your local machine unless you explicitly clone or run this repository yourself.
+`npm ci && npm test`. The action is in `action.yml`, the entry point in `src/index.js`, and the publishing logic in `src/publisher.js`.
