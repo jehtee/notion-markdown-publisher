@@ -40,4 +40,4 @@ const result = await publishFolder({
   force: env('FORCE') === 'true',
 });
 
-console.log(`Done: ${result.published} file(s) in the publish folder, project page ${result.projectPageId}.`);
+if (result) console.log(`Done: ${result.published} file(s) in the publish folder, project page ${result.projectPageId}.`);

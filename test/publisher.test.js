@@ -115,6 +115,18 @@ test('only .md and .pdf files directly in the publish folder are published, titl
   ]);
 });
 
+test('a repository without a publish folder leaves Notion alone', async () => {
+  const dir = await repo({'notes.md': '# Not published'});
+  const notion = notionMock({
+    project: [{id: 'old', type: 'child_page', has_children: false, child_page: {title: 'old'}}],
+  });
+  const calls = [];
+  const client = new Proxy(notion.client, {get: (target, key) => (calls.push(key), target[key])});
+  assert.equal(await findPublishFiles(dir, 'publish'), null);
+  assert.equal(await publishFolder({notion: client, workspace: dir, parentPageId: 'home', projectPageTitle: 'ISPA - 00 - Roadmap'}), null);
+  assert.deepEqual(calls, []);
+});
+
 test('relative links become plain text', () => {
   const blocks = convertMarkdown('See [other](./other.md) and [site](https://example.com).', 'a.md');
   const runs = blocks[0].paragraph.rich_text;

@@ -60,12 +60,14 @@ const toPosix = (value) => value.split(path.sep).join('/');
 
 // Every .md and .pdf directly inside the publish folder is published.
 // Subfolders are for assets such as images and are not published themselves.
+// Returns null when the folder does not exist: the repository has nothing to publish yet.
 export async function findPublishFiles(workspace, publishDir) {
   const dir = resolveRepoPath(workspace, publishDir, 'publish-dir');
   let entries;
   try {
     entries = await fs.readdir(dir, {withFileTypes: true});
   } catch (error) {
+    if (error.code === 'ENOENT') return null;
     throw new Error(`Cannot read publish folder ${publishDir}: ${error.message}`);
   }
   const files = entries
@@ -387,6 +389,11 @@ async function publishPdf(gateway, projectPageId, file, existingFileBlocks, forc
 export async function publishFolder({notion, workspace, publishDir = 'publish', projectPageId, parentPageId, projectPageTitle, force = false}) {
   const gateway = new NotionGateway(notion);
   const files = await findPublishFiles(workspace, publishDir);
+  // No folder at all: leave Notion alone, so a repository that has not started publishing never removes anything.
+  if (!files) {
+    console.log(`::notice::No ${publishDir} folder; nothing to publish.`);
+    return null;
+  }
   if (!files.length) console.log(`::warning::No .md or .pdf files found in ${publishDir}.`);
 
   const titles = new Map();
