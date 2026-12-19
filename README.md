@@ -4,16 +4,18 @@ A GitHub Action that publishes a repository's `publish/` folder to a Notion proj
 
 ## What it does
 
-- Every `.md` file directly in `publish/` becomes a Notion page inside the project page, titled with the file name (`vision-trg.md` becomes the page `vision-trg`).
+- Every `.md` file in `publish/` becomes a Notion page inside the project page, titled with the file name (`vision-trg.md` becomes the page `vision-trg`).
 - Images the Markdown references, such as `![Roadmap](road-map-01.png)`, are uploaded to Notion, so they display even when the repository is private. Paths are relative to the Markdown file and can point anywhere in the repository. The alt text becomes the image caption. Images on the web (`https://…`) are linked as they are.
-- Every `.pdf` file directly in `publish/` is uploaded and shown as a file link (not a preview) at the bottom of the project page.
+- Every `.pdf` file in `publish/` is uploaded and shown as a file link (not a preview) at the bottom of its folder's page.
 - Every run republishes every file, so Notion always matches `publish/`.
-- Subfolders of `publish/` are for assets such as images. Their files are not published as pages.
+- Folders in `publish/` become pages, so the Notion page tree follows the folder tree. `publish/clients/ispa/plan.md` becomes the page `plan` inside `ispa` inside `clients` inside the project page. Existing pages with those names are reused; missing ones are created.
+- Folders that hold no `.md` or `.pdf` files (such as an `images/` folder) are not turned into pages. Folders whose names start with a dot are ignored.
+- A Markdown file named like a folder next to it (`clients.md` beside `clients/`) becomes the content of that folder's page.
 
 Pages and file links are matched by name, and nothing extra is added to them in Notion. So:
 
-- A page in the project page with the same title as a Markdown file is overwritten, even if you made it by hand. Edits made in Notion to a published page are overwritten by the next run.
-- A file link on the project page with the same name as a PDF is replaced.
+- A page in the same place with the same title as a Markdown file is overwritten, even if you made it by hand. Edits made in Notion to a published page are overwritten by the next run.
+- A file link on the folder's page with the same name as a PDF is replaced.
 - Removing or renaming a file in `publish/` does not remove the old page or file link. Delete it in Notion.
 - Pages and notes with other names are left alone.
 

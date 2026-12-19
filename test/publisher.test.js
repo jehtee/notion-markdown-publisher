@@ -100,19 +100,60 @@ test('resolveRepoPath rejects traversal', () => {
   assert.throws(() => resolveRepoPath('/repo', '../outside.md', 'source'), /escapes/);
 });
 
-test('only .md and .pdf files directly in the publish folder are published, titled by filename', async () => {
+test('.md and .pdf files in the publish folder and its subfolders are published, titled by filename', async () => {
   const dir = await repo({
     'publish/vision-trg.md': '# Vision',
     'publish/proposal-01.pdf': '%PDF',
     'publish/road-map.png': PNG,
-    'publish/images/nested.md': '# Not published',
+    'publish/images/road-map.png': PNG,
+    'publish/clients/ispa/plan.md': '# Plan',
+    'publish/.hidden/secret.md': '# Not published',
     'notes.md': '# Not published',
   });
   const files = await findPublishFiles(dir, 'publish');
-  assert.deepEqual(files.map((file) => [file.title, file.kind, file.source]), [
-    ['proposal-01', 'pdf', 'publish/proposal-01.pdf'],
-    ['vision-trg', 'markdown', 'publish/vision-trg.md'],
+  assert.deepEqual(files.map((file) => [file.title, file.kind, file.folders.join('/'), file.source]), [
+    ['proposal-01', 'pdf', '', 'publish/proposal-01.pdf'],
+    ['vision-trg', 'markdown', '', 'publish/vision-trg.md'],
+    ['plan', 'markdown', 'clients/ispa', 'publish/clients/ispa/plan.md'],
   ]);
+});
+
+test('folders become pages inside their parent folder page, reusing pages that already exist', async () => {
+  const dir = await repo({
+    'publish/top.md': '# Top',
+    'publish/clients/ispa/plan.md': '# Plan\n\n![Map](../../images/map.png)',
+    'publish/clients/ispa/brief.pdf': '%PDF',
+    'publish/clients/trg/roadmap.md': '# Roadmap',
+    'publish/images/map.png': PNG,
+  });
+  const notion = notionMock({
+    project: [{id: 'clients-page', type: 'child_page', has_children: true, child_page: {title: 'clients'}}],
+  });
+  await run(notion, dir);
+  await run(notion, dir);
+
+  assert.deepEqual(notion.titles('project'), ['clients', 'top']);
+  assert.deepEqual(notion.titles('clients-page'), ['ispa', 'trg']);
+  const ispa = notion.kids('clients-page').find((block) => block.child_page?.title === 'ispa').id;
+  assert.deepEqual(notion.titles(ispa), ['plan']);
+  assert.deepEqual(notion.kids(ispa).filter((block) => block.type === 'file').map((block) => block.file.name), ['brief.pdf']);
+  const plan = notion.kids(ispa).find((block) => block.child_page?.title === 'plan').id;
+  assert.equal(notion.kids(plan).filter((block) => block.type === 'image').length, 1);
+});
+
+test('a Markdown file named like a folder becomes that folder page\'s content, keeping its sub-pages and PDFs', async () => {
+  const dir = await repo({
+    'publish/clients.md': '# Clients overview',
+    'publish/clients/brief.pdf': '%PDF',
+    'publish/clients/ispa.md': '# ISPA',
+  });
+  const notion = notionMock();
+  await run(notion, dir);
+  await run(notion, dir);
+
+  assert.deepEqual(notion.titles('project'), ['clients']);
+  const clients = notion.kids('project')[0].id;
+  assert.deepEqual(notion.kids(clients).map((block) => block.type).sort(), ['child_page', 'file', 'heading_1']);
 });
 
 test('a repository without a publish folder leaves Notion alone', async () => {

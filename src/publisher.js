@@ -15,7 +15,8 @@ const MAX_UPLOAD_BYTES = 20 * 1024 * 1024; // Notion single-part upload limit
 const MAX_LAYOUT_DEPTH = 4;
 const SAFE_URL = /^(https?:\/\/|mailto:)/i;
 const REMOTE_URL = /^https?:\/\//i;
-const PRESERVED_TYPES = new Set(['child_page', 'child_database']);
+// Sub-pages and PDF file links stay when a page's Markdown body is rewritten.
+const PRESERVED_TYPES = new Set(['child_page', 'child_database', 'file']);
 
 const CONTENT_TYPES = {
   '.png': 'image/png',
@@ -48,30 +49,45 @@ export function resolveRepoPath(workspace, relativePath, label) {
 
 const toPosix = (value) => value.split(path.sep).join('/');
 
-// Every .md and .pdf directly inside the publish folder is published.
-// Subfolders are for assets such as images and are not published themselves.
+const MAX_FOLDER_DEPTH = 10;
+
+// Every .md and .pdf in the publish folder is published. Each subfolder that holds .md or .pdf files
+// (directly or further down) becomes a page named after the folder; folders holding only images are skipped.
+// Folders whose names start with a dot are ignored.
 // Returns null when the folder does not exist: the repository has nothing to publish yet.
 export async function findPublishFiles(workspace, publishDir) {
   const dir = resolveRepoPath(workspace, publishDir, 'publish-dir');
-  let entries;
-  try {
-    entries = await fs.readdir(dir, {withFileTypes: true});
-  } catch (error) {
-    if (error.code === 'ENOENT') return null;
-    throw new Error(`Cannot read publish folder ${publishDir}: ${error.message}`);
-  }
-  const files = entries
-    .filter((entry) => entry.isFile())
-    .map((entry) => entry.name)
-    .filter((name) => /\.(md|pdf)$/i.test(name))
-    .sort((a, b) => a.localeCompare(b));
-  return files.map((name) => ({
-    name,
-    title: path.basename(name, path.extname(name)),
-    kind: /\.pdf$/i.test(name) ? 'pdf' : 'markdown',
-    absolutePath: path.join(dir, name),
-    source: toPosix(path.relative(path.resolve(workspace), path.join(dir, name))),
-  }));
+  const files = [];
+  const walk = async (current, folders) => {
+    let entries;
+    try {
+      entries = await fs.readdir(current, {withFileTypes: true});
+    } catch (error) {
+      if (error.code === 'ENOENT' && !folders.length) return false;
+      throw new Error(`Cannot read publish folder ${publishDir}: ${error.message}`);
+    }
+    entries.sort((a, b) => a.name.localeCompare(b.name));
+    for (const entry of entries) {
+      if (entry.isFile() && /\.(md|pdf)$/i.test(entry.name)) {
+        const absolutePath = path.join(current, entry.name);
+        files.push({
+          name: entry.name,
+          title: path.basename(entry.name, path.extname(entry.name)),
+          kind: /\.pdf$/i.test(entry.name) ? 'pdf' : 'markdown',
+          folders,
+          absolutePath,
+          source: toPosix(path.relative(path.resolve(workspace), absolutePath)),
+        });
+      }
+    }
+    for (const entry of entries) {
+      if (!entry.isDirectory() || entry.name.startsWith('.')) continue;
+      if (folders.length >= MAX_FOLDER_DEPTH) throw new Error(`${publishDir} nests folders more than ${MAX_FOLDER_DEPTH} levels deep.`);
+      await walk(path.join(current, entry.name), [...folders, entry.name]);
+    }
+    return true;
+  };
+  return (await walk(dir, [])) ? files : null;
 }
 
 // ---------- Markdown conversion ----------
@@ -216,8 +232,16 @@ async function collectChildPages(gateway, blockId, depth = 0, found = []) {
 const normalizeTitle = (title) => title.normalize('NFC').replace(/\s+/g, ' ').trim();
 const titleProperty = (title) => ({title: {type: 'title', title: [textRun(title)]}});
 
-async function findOrCreatePage(gateway, parentId, title) {
+async function findOrCreatePage(gateway, parentId, title, cache) {
   const wanted = normalizeTitle(title);
+  const cacheKey = `${parentId}\n${wanted}`;
+  if (cache?.has(cacheKey)) return cache.get(cacheKey);
+  const id = await findOrCreatePageUncached(gateway, parentId, title, wanted);
+  cache?.set(cacheKey, id);
+  return id;
+}
+
+async function findOrCreatePageUncached(gateway, parentId, title, wanted) {
   const matches = (await collectChildPages(gateway, parentId)).filter((page) => normalizeTitle(page.title) === wanted);
   if (matches.length > 1) {
     throw new Error(
@@ -306,9 +330,10 @@ async function prepareMarkdown(file, workspace) {
 }
 
 // The page whose title matches the file name is rewritten on every run.
-async function publishMarkdown(gateway, projectPageId, file, workspace) {
+// If a folder has the same name as the file, the file's content goes on the folder's page.
+async function publishMarkdown(gateway, folderPageId, file, workspace, cache) {
   const prepared = await prepareMarkdown(file, workspace);
-  const pageId = await findOrCreatePage(gateway, projectPageId, file.title);
+  const pageId = await findOrCreatePage(gateway, folderPageId, file.title, cache);
   const existing = await listChildren(gateway, pageId);
   for (const image of prepared.images) {
     const uploadId = await uploadFile(gateway, image.filePath, file.source);
@@ -319,12 +344,17 @@ async function publishMarkdown(gateway, projectPageId, file, workspace) {
   return pageId;
 }
 
-// File blocks on the project page with the same file name are replaced on every run.
-async function publishPdf(gateway, projectPageId, file, existingFileBlocks) {
-  const current = existingFileBlocks.filter((entry) => entry.name === file.name);
+const listFileBlocks = async (gateway, pageId) =>
+  (await listChildren(gateway, pageId))
+    .filter((block) => block.type === 'file')
+    .map((block) => ({id: block.id, name: block.file?.name || ''}));
+
+// File blocks on the folder's page with the same file name are replaced on every run.
+async function publishPdf(gateway, folderPageId, file) {
+  const current = (await listFileBlocks(gateway, folderPageId)).filter((entry) => entry.name === file.name);
   const uploadId = await uploadFile(gateway, file.absolutePath, file.source);
   const appended = [];
-  await appendBlocks(gateway, projectPageId, [{
+  await appendBlocks(gateway, folderPageId, [{
     type: 'file',
     file: {
       type: 'file_upload',
@@ -333,7 +363,7 @@ async function publishPdf(gateway, projectPageId, file, existingFileBlocks) {
     },
   }], appended);
   await deleteBlocks(gateway, current.map((entry) => entry.id));
-  console.log(`Published ${file.source} as a file link on the project page`);
+  console.log(`Published ${file.source} as a file link on page ${folderPageId}`);
 }
 
 // Pages and file links are matched by name only, so nothing extra is shown in Notion.
@@ -350,7 +380,7 @@ export async function publishFolder({notion, workspace, publishDir = 'publish', 
 
   const titles = new Map();
   for (const file of files.filter((entry) => entry.kind === 'markdown')) {
-    const key = normalizeTitle(file.title).toLowerCase();
+    const key = [...file.folders, normalizeTitle(file.title).toLowerCase()].join('/');
     if (titles.has(key)) throw new Error(`${titles.get(key)} and ${file.source} would both become the page "${file.title}". Rename one.`);
     titles.set(key, file.source);
   }
@@ -366,14 +396,18 @@ export async function publishFolder({notion, workspace, publishDir = 'publish', 
   // Convert everything first, so a broken file stops the run before anything in Notion changes.
   for (const file of files.filter((entry) => entry.kind === 'markdown')) await prepareMarkdown(file, workspace);
 
-  const projectBlocks = await listChildren(gateway, projectId);
-  const fileBlocks = projectBlocks
-    .filter((block) => block.type === 'file')
-    .map((block) => ({id: block.id, name: block.file?.name || ''}));
+  // Each folder maps to a page inside its parent folder's page; existing pages are reused.
+  const cache = new Map();
+  const folderPage = async (folders) => {
+    let pageId = projectId;
+    for (const folder of folders) pageId = await findOrCreatePage(gateway, pageId, folder, cache);
+    return pageId;
+  };
 
   for (const file of files) {
-    if (file.kind === 'markdown') await publishMarkdown(gateway, projectId, file, workspace);
-    else await publishPdf(gateway, projectId, file, fileBlocks);
+    const pageId = await folderPage(file.folders);
+    if (file.kind === 'markdown') await publishMarkdown(gateway, pageId, file, workspace, cache);
+    else await publishPdf(gateway, pageId, file);
   }
 
   return {projectPageId: projectId, published: files.length};
