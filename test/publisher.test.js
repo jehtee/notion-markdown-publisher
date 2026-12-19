@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import {convertMarkdown, findPublishFiles, parseMarker, publishFolder, resolveRepoPath} from '../src/publisher.js';
+import {convertMarkdown, findPublishFiles, publishFolder, resolveRepoPath} from '../src/publisher.js';
 
 const PNG = Buffer.from('89504e470d0a1a0a', 'hex');
 
@@ -160,8 +160,8 @@ test('publishes a page with its local image uploaded to Notion', async () => {
     ['road-map-01.png', 'image/png'],
     ['login page.png', 'image/png'],
   ]);
-  const marker = parseMarker(notion.kids(pageId).at(-1).paragraph.rich_text[0].text.content);
-  assert.equal(marker.source, 'publish/vision-trg.md');
+  assert.equal(notion.kids(pageId).at(-1).type, 'image');
+  assert.equal(notion.kids(pageId).some((block) => block.type === 'divider'), false);
 });
 
 test('a missing image stops the run before anything in Notion changes', async () => {
@@ -172,47 +172,48 @@ test('a missing image stops the run before anything in Notion changes', async ()
   assert.equal(notion.calls.append, 0);
 });
 
-test('unchanged files are skipped on the next run; changed files are republished', async () => {
+test('every run rewrites the page by title, replacing old content without duplicating it', async () => {
   const dir = await repo({'publish/a.md': '# A\n\n![i](i.png)', 'publish/i.png': PNG});
-  const notion = notionMock();
+  const old = {rich_text: [{plain_text: 'Published from GitHub: publish/a.md · 123'}]};
+  const notion = notionMock({
+    project: [{id: 'pa', type: 'child_page', has_children: true, child_page: {title: 'a'}}],
+    pa: [{id: 'old1', type: 'divider', divider: {}}, {id: 'old2', type: 'paragraph', paragraph: old}],
+  });
   await run(notion, dir);
-  const appends = notion.calls.append;
   await run(notion, dir);
-  assert.equal(notion.calls.append, appends);
-  assert.equal(notion.uploads.length, 1);
-
-  await fs.writeFile(path.join(dir, 'publish/i.png'), Buffer.concat([PNG, Buffer.from('changed')]));
-  await run(notion, dir);
+  assert.deepEqual(notion.titles('project'), ['a']);
   assert.equal(notion.uploads.length, 2);
-  const pageId = notion.kids('project')[0].id;
-  assert.equal(notion.kids(pageId).filter((block) => block.type === 'image').length, 1);
+  assert.deepEqual(notion.kids('pa').map((block) => block.type), ['heading_1', 'image']);
 });
 
 test('PDFs become file links on the project page and are replaced, not duplicated', async () => {
   const dir = await repo({'publish/proposal-01.pdf': '%PDF-1'});
-  const notion = notionMock({project: [{id: 'own', type: 'paragraph', paragraph: {rich_text: [{plain_text: 'My notes'}]}}]});
+  const notion = notionMock({project: [
+    {id: 'own', type: 'paragraph', paragraph: {rich_text: [{plain_text: 'My notes'}]}},
+    {id: 'oldpdf', type: 'file', file: {name: 'proposal-01.pdf', caption: [{plain_text: 'Published from GitHub: publish/proposal-01.pdf · 123'}]}},
+    {id: 'otherpdf', type: 'file', file: {name: 'mine.pdf', caption: []}},
+  ]});
   await run(notion, dir);
   await fs.writeFile(path.join(dir, 'publish/proposal-01.pdf'), '%PDF-2');
   await run(notion, dir);
 
   const files = notion.kids('project').filter((block) => block.type === 'file');
-  assert.equal(files.length, 1);
-  assert.equal(files[0].file.name, 'proposal-01.pdf');
+  assert.deepEqual(files.map((block) => block.file.name), ['mine.pdf', 'proposal-01.pdf']);
+  assert.equal(files[1].file.caption, undefined);
   assert.equal(notion.uploads.at(-1).content_type, 'application/pdf');
   assert.equal(notion.kids('project')[0].id, 'own');
 });
 
-test('files removed from the publish folder are removed from Notion; other pages are left alone', async () => {
-  const dir = await repo({'publish/a.md': '# A', 'publish/b.md': '# B', 'publish/c.pdf': '%PDF'});
+test('files removed from the publish folder stay in Notion; other pages are left alone', async () => {
+  const dir = await repo({'publish/a.md': '# A', 'publish/b.md': '# B'});
   const notion = notionMock({project: [{id: 'mine', type: 'child_page', has_children: false, child_page: {title: 'My own page'}}]});
   await run(notion, dir);
   assert.deepEqual(notion.titles('project'), ['My own page', 'a', 'b']);
 
   await fs.rm(path.join(dir, 'publish/b.md'));
-  await fs.rm(path.join(dir, 'publish/c.pdf'));
   await run(notion, dir);
-  assert.deepEqual(notion.titles('project'), ['My own page', 'a']);
-  assert.equal(notion.kids('project').some((block) => block.type === 'file'), false);
+  assert.deepEqual(notion.titles('project'), ['My own page', 'a', 'b']);
+  assert.equal(notion.trashed.size, 0);
 });
 
 test('finds the project page inside a column layout instead of creating a duplicate', async () => {

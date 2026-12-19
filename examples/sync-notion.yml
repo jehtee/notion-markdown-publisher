@@ -2,11 +2,6 @@ name: Publish to Notion
 
 on:
   workflow_dispatch:
-    inputs:
-      force:
-        description: Republish every file, even unchanged ones
-        type: boolean
-        default: false
   push:
     branches: [main]
     paths:
@@ -29,4 +24,3 @@ jobs:
           notion-token: ${{ secrets.NOTION_TOKEN }}
           parent-page-id: replace-with-the-id-of-the-page-that-holds-project-pages
           project-page-title: Replace With Project Page Title
-          force: ${{ inputs.force || false }}

@@ -31,7 +31,7 @@ inputs:
     required: false
     default: publish
   force:
-    description: Set to true to republish every file even if it has not changed.
+    description: No longer used; every run republishes every file. Kept so existing workflows don't break.
     required: false
     default: 'false'
 

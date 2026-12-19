@@ -7,13 +7,15 @@ A GitHub Action that publishes a repository's `publish/` folder to a Notion proj
 - Every `.md` file directly in `publish/` becomes a Notion page inside the project page, titled with the file name (`vision-trg.md` becomes the page `vision-trg`).
 - Images the Markdown references, such as `![Roadmap](road-map-01.png)`, are uploaded to Notion, so they display even when the repository is private. Paths are relative to the Markdown file and can point anywhere in the repository. The alt text becomes the image caption. Images on the web (`https://…`) are linked as they are.
 - Every `.pdf` file directly in `publish/` is uploaded and shown as a file link (not a preview) at the bottom of the project page.
-- Removing a file from `publish/` removes its page (to the Notion trash) or its file link on the next run.
-- Files that have not changed since the last run are skipped.
+- Every run republishes every file, so Notion always matches `publish/`.
 - Subfolders of `publish/` are for assets such as images. Their files are not published as pages.
 
-Each published page ends with a gray line, `Published from GitHub: <path> · <version>`. The action uses this line to recognize the pages and files it manages. It never edits or removes pages or files without it, so you can keep your own pages and notes on the project page.
+Pages and file links are matched by name, and nothing extra is added to them in Notion. So:
 
-Edits made in Notion to a published page are overwritten by the next run.
+- A page in the project page with the same title as a Markdown file is overwritten, even if you made it by hand. Edits made in Notion to a published page are overwritten by the next run.
+- A file link on the project page with the same name as a PDF is replaced.
+- Removing or renaming a file in `publish/` does not remove the old page or file link. Delete it in Notion.
+- Pages and notes with other names are left alone.
 
 ## Set up a project repository
 
@@ -22,7 +24,7 @@ Edits made in Notion to a published page are overwritten by the next run.
 3. Copy [`examples/sync-notion.yml`](examples/sync-notion.yml) to `.github/workflows/sync-notion.yml` and set:
    - `parent-page-id`: the ID of the Notion page that holds the project pages (the last 32 characters of its link).
    - `project-page-title`: the title of this repository's project page. If no page with that title exists inside the parent page, it is created. Pages inside columns or toggles are found too.
-4. Put files in `publish/` and push. To republish everything, run the workflow by hand with **force** checked.
+4. Put files in `publish/` and push. You can also run the workflow by hand.
 
 Instead of `parent-page-id` and `project-page-title`, you can give `project-page-id` directly.
 

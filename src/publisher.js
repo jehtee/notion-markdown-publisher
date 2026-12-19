@@ -1,4 +1,3 @@
-import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import martian from '@tryfabric/martian';
@@ -6,8 +5,6 @@ import {isNotionClientError} from '@notionhq/client';
 
 const {markdownToBlocks} = martian;
 
-// Bump when the way pages are rendered changes, so every page is republished once.
-const FORMAT_VERSION = '2';
 const PAGE_SIZE = 100;
 const APPEND_BATCH_SIZE = 100;
 const MAX_RETRIES = 5;
@@ -19,7 +16,6 @@ const MAX_LAYOUT_DEPTH = 4;
 const SAFE_URL = /^(https?:\/\/|mailto:)/i;
 const REMOTE_URL = /^https?:\/\//i;
 const PRESERVED_TYPES = new Set(['child_page', 'child_database']);
-const MARKER_PREFIX = 'Published from GitHub: ';
 
 const CONTENT_TYPES = {
   '.png': 'image/png',
@@ -36,12 +32,6 @@ const CONTENT_TYPES = {
 };
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-const sha = (...parts) => {
-  const hash = crypto.createHash('sha256');
-  for (const part of parts) hash.update(part);
-  return hash.digest('hex').slice(0, 12);
-};
-const plainText = (richText = []) => richText.map((part) => part.plain_text ?? part.text?.content ?? '').join('');
 const textRun = (content, annotations = {}) => ({type: 'text', text: {content}, annotations});
 
 // ---------- Paths ----------
@@ -166,21 +156,6 @@ export function localImages(blocks, markdownPath, workspace, source) {
     images.push({block, filePath: resolveRepoPath(workspace, fromRepo, `image ${url} in ${source}`)});
   }
   return images;
-}
-
-function markerBlock(source, hash) {
-  return {
-    type: 'paragraph',
-    paragraph: {
-      rich_text: [textRun(`${MARKER_PREFIX}${source} · ${hash}`, {italic: true, color: 'gray'})],
-    },
-  };
-}
-
-export function parseMarker(text) {
-  if (!text.startsWith(MARKER_PREFIX)) return undefined;
-  const [source, hash] = text.slice(MARKER_PREFIX.length).split(' · ');
-  return source ? {source: source.trim(), hash: (hash || '').trim()} : undefined;
 }
 
 // ---------- Notion API ----------
@@ -314,63 +289,39 @@ async function replacePageBody(gateway, pageId, existing, newBlocks) {
   }
 }
 
-function findMarker(blocks) {
-  for (const block of [...blocks].reverse()) {
-    if (block.type !== 'paragraph') continue;
-    const marker = parseMarker(plainText(block.paragraph?.rich_text));
-    if (marker) return marker;
-  }
-  return undefined;
-}
-
-function fileMarker(block) {
-  if (block.type !== 'file') return undefined;
-  return parseMarker(plainText(block.file?.caption));
-}
-
 // ---------- Publishing ----------
 
 async function prepareMarkdown(file, workspace) {
   const markdown = await fs.readFile(file.absolutePath, 'utf8');
   const blocks = convertMarkdown(markdown, file.source);
   const images = localImages(blocks, file.absolutePath, workspace, file.source);
-  const imageBytes = [];
   for (const image of images) {
     try {
-      imageBytes.push(await fs.readFile(image.filePath));
+      await fs.access(image.filePath);
     } catch (error) {
       throw new Error(`${file.source}: image ${image.block.image.external.url} not found (${error.message}).`);
     }
   }
-  return {blocks, images, hash: sha(FORMAT_VERSION, markdown, ...imageBytes)};
+  return {blocks, images};
 }
 
-async function publishMarkdown(gateway, projectPageId, file, workspace, force) {
+// The page whose title matches the file name is rewritten on every run.
+async function publishMarkdown(gateway, projectPageId, file, workspace) {
   const prepared = await prepareMarkdown(file, workspace);
   const pageId = await findOrCreatePage(gateway, projectPageId, file.title);
   const existing = await listChildren(gateway, pageId);
-  const marker = findMarker(existing);
-  if (!force && marker?.hash === prepared.hash) {
-    console.log(`Unchanged: ${file.source}`);
-    return pageId;
-  }
   for (const image of prepared.images) {
     const uploadId = await uploadFile(gateway, image.filePath, file.source);
     image.block.image = {type: 'file_upload', file_upload: {id: uploadId}, caption: image.block.image.caption || []};
   }
-  await replacePageBody(gateway, pageId, existing, [...prepared.blocks, {type: 'divider', divider: {}}, markerBlock(file.source, prepared.hash)]);
+  await replacePageBody(gateway, pageId, existing, prepared.blocks);
   console.log(`Published ${file.source} -> ${pageId}`);
   return pageId;
 }
 
-async function publishPdf(gateway, projectPageId, file, existingFileBlocks, force) {
-  const data = await fs.readFile(file.absolutePath);
-  const hash = sha(FORMAT_VERSION, data);
-  const current = existingFileBlocks.filter((entry) => entry.marker.source === file.source);
-  if (!force && current.length === 1 && current[0].marker.hash === hash) {
-    console.log(`Unchanged: ${file.source}`);
-    return;
-  }
+// File blocks on the project page with the same file name are replaced on every run.
+async function publishPdf(gateway, projectPageId, file, existingFileBlocks) {
+  const current = existingFileBlocks.filter((entry) => entry.name === file.name);
   const uploadId = await uploadFile(gateway, file.absolutePath, file.source);
   const appended = [];
   await appendBlocks(gateway, projectPageId, [{
@@ -379,17 +330,18 @@ async function publishPdf(gateway, projectPageId, file, existingFileBlocks, forc
       type: 'file_upload',
       file_upload: {id: uploadId},
       name: file.name,
-      caption: [textRun(`${MARKER_PREFIX}${file.source} · ${hash}`, {italic: true, color: 'gray'})],
     },
   }], appended);
   await deleteBlocks(gateway, current.map((entry) => entry.id));
   console.log(`Published ${file.source} as a file link on the project page`);
 }
 
-export async function publishFolder({notion, workspace, publishDir = 'publish', projectPageId, parentPageId, projectPageTitle, force = false}) {
+// Pages and file links are matched by name only, so nothing extra is shown in Notion.
+// Removing a file from the publish folder does not remove it from Notion.
+export async function publishFolder({notion, workspace, publishDir = 'publish', projectPageId, parentPageId, projectPageTitle}) {
   const gateway = new NotionGateway(notion);
   const files = await findPublishFiles(workspace, publishDir);
-  // No folder at all: leave Notion alone, so a repository that has not started publishing never removes anything.
+  // No folder at all: the repository has nothing to publish yet.
   if (!files) {
     console.log(`::notice::No ${publishDir} folder; nothing to publish.`);
     return null;
@@ -414,27 +366,14 @@ export async function publishFolder({notion, workspace, publishDir = 'publish', 
   // Convert everything first, so a broken file stops the run before anything in Notion changes.
   for (const file of files.filter((entry) => entry.kind === 'markdown')) await prepareMarkdown(file, workspace);
 
-  const published = new Set(files.map((file) => file.source));
   const projectBlocks = await listChildren(gateway, projectId);
-  const fileBlocks = projectBlocks.map((block) => ({id: block.id, marker: fileMarker(block)})).filter((entry) => entry.marker);
+  const fileBlocks = projectBlocks
+    .filter((block) => block.type === 'file')
+    .map((block) => ({id: block.id, name: block.file?.name || ''}));
 
   for (const file of files) {
-    if (file.kind === 'markdown') await publishMarkdown(gateway, projectId, file, workspace, force);
-    else await publishPdf(gateway, projectId, file, fileBlocks, force);
-  }
-
-  // GitHub is the source of truth: remove what this action published earlier for files no longer in the folder.
-  // Pages and files without the "Published from GitHub" marker are never touched.
-  for (const entry of fileBlocks.filter((item) => !published.has(item.marker.source))) {
-    await deleteBlocks(gateway, [entry.id]);
-    console.log(`Removed file link for ${entry.marker.source} (no longer in ${publishDir})`);
-  }
-  for (const page of await collectChildPages(gateway, projectId)) {
-    const marker = findMarker(await listChildren(gateway, page.id));
-    if (marker && !published.has(marker.source)) {
-      await gateway.call(`Move ${page.title} to trash`, () => gateway.notion.pages.update({page_id: page.id, in_trash: true}));
-      console.log(`Moved page "${page.title}" to the Notion trash (${marker.source} is no longer in ${publishDir})`);
-    }
+    if (file.kind === 'markdown') await publishMarkdown(gateway, projectId, file, workspace);
+    else await publishPdf(gateway, projectId, file, fileBlocks);
   }
 
   return {projectPageId: projectId, published: files.length};

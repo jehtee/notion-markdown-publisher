@@ -37,7 +37,6 @@ const result = await publishFolder({
   projectPageId: env('PROJECT_PAGE_ID'),
   parentPageId,
   projectPageTitle,
-  force: env('FORCE') === 'true',
 });
 
 if (result) console.log(`Done: ${result.published} file(s) in the publish folder, project page ${result.projectPageId}.`);
